@@ -57,6 +57,20 @@ impl UserConfig {
     })
   }
 
+  /// Creates an in-memory `UserConfig` for unit tests without requiring a
+  /// YAML file on disk.
+  #[cfg(test)]
+  pub fn from_parsed(path: PathBuf, value: ParsedConfig) -> Self {
+    let window_rules_by_event = Self::window_rules_by_event(&value);
+
+    Self {
+      path,
+      value,
+      value_str: String::new(),
+      window_rules_by_event,
+    }
+  }
+
   /// Reads and validates the user config from the given path.
   ///
   /// Creates a new config file from sample if it doesn't exist.

@@ -42,6 +42,7 @@ mod pending_sync;
 mod sys_tray;
 mod traits;
 mod user_config;
+mod window_state;
 mod wm;
 mod wm_state;
 
@@ -218,7 +219,9 @@ async fn start_wm(
         if wm.state.is_paused {
           Ok(())
         } else {
-          wm.state.cleanup_invalid_windows()
+          let res = wm.state.cleanup_invalid_windows();
+          wm.state.persist_window_state(&config);
+          res
         }
       },
       Some((

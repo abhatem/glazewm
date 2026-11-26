@@ -16,15 +16,20 @@ use crate::{
     container::set_focused_descendant,
     general::platform_sync,
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
-    window::{manage_window, unmanage_window},
+    window::{
+      check_is_manageable, manage_window_with_properties,
+      move_window_to_workspace, unmanage_window,
+    },
+    workspace::{activate_workspace, deactivate_workspace},
   },
   models::{
-    Container, Monitor, NativeMonitorProperties, RootContainer,
-    WindowContainer, Workspace, WorkspaceTarget,
+    Container, Monitor, NativeMonitorProperties, NativeWindowProperties,
+    RootContainer, WindowContainer, Workspace, WorkspaceTarget,
   },
   pending_sync::PendingSync,
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
+  window_state::{self, WindowWorkspaceMap},
 };
 
 pub struct WmState {
@@ -70,6 +75,10 @@ pub struct WmState {
   /// Whether the initial state has been populated.
   has_initialized: bool,
 
+  /// Last window-to-workspace mapping persisted to disk. Used to avoid
+  /// redundant writes when window assignments have not changed.
+  last_persisted_window_state: Option<WindowWorkspaceMap>,
+
   /// Sender for emitting WM-related events.
   event_tx: mpsc::UnboundedSender<WmEvent>,
 
@@ -95,6 +104,7 @@ impl WmState {
       is_paused: false,
       is_focus_synced: false,
       has_initialized: false,
+      last_persisted_window_state: None,
       event_tx,
       exit_tx,
     }
@@ -111,45 +121,318 @@ impl WmState {
 
     // Create a monitor, and consequently a workspace, for each detected
     // native monitor.
-    for native_display in self.dispatcher.sorted_displays()? {
-      if let Ok(native_properties) =
+    let displays = self
+      .dispatcher
+      .sorted_displays()?
+      .into_iter()
+      .filter_map(|native_display| {
         NativeMonitorProperties::try_from(&native_display)
-      {
-        let monitor =
-          add_monitor(native_display, native_properties, self)?;
-        move_bounded_workspaces_to_new_monitor(&monitor, self, config)?;
-      }
-    }
+          .ok()
+          .map(|native_properties| (native_display, native_properties))
+      })
+      .collect::<Vec<_>>();
+
+    let initial_displayed_workspaces =
+      self.populate_monitors(displays, config)?;
+
+    let saved_window_workspaces =
+      if config.value.general.restore_window_workspaces {
+        window_state::load_window_state(&config.path)
+      } else {
+        WindowWorkspaceMap::new()
+      };
 
     // Manage windows in reverse z-order (bottom to top). This helps to
     // preserve the original stacking order.
     for native_window in
       self.dispatcher.visible_windows()?.into_iter().rev()
     {
-      let nearest_workspace = self
-        .nearest_monitor(&native_window)
-        .and_then(|m| m.displayed_workspace());
+      let Some(nearest_monitor) = self.nearest_monitor(&native_window)
+      else {
+        continue;
+      };
 
-      if let Some(workspace) = nearest_workspace {
-        manage_window(
-          native_window,
-          Some(workspace.into()),
-          self,
-          config,
-        )?;
-      }
+      let Some(nearest_workspace) = nearest_monitor.displayed_workspace()
+      else {
+        continue;
+      };
+
+      let Some(native_properties) =
+        check_is_manageable(&native_window).unwrap_or(None)
+      else {
+        continue;
+      };
+
+      self.manage_and_restore_initial_window(
+        native_window,
+        native_properties,
+        &nearest_monitor,
+        nearest_workspace,
+        &saved_window_workspaces,
+        config,
+      )?;
     }
 
-    let container_to_focus = focused_window
+    self.finalize_populate(
+      focused_window.as_ref(),
+      &initial_displayed_workspaces,
+      config,
+    )?;
+
+    platform_sync(self, config)?;
+    self.has_initialized = true;
+    self.persist_window_state(config);
+
+    Ok(())
+  }
+
+  #[cfg(test)]
+  pub(crate) fn populate_for_test(
+    &mut self,
+    displays: Vec<(Display, NativeMonitorProperties)>,
+    visible_windows: Vec<(NativeWindow, NativeWindowProperties, usize)>,
+    focused_window: Option<&NativeWindow>,
+    config: &mut UserConfig,
+  ) -> anyhow::Result<()> {
+    let initial_displayed_workspaces =
+      self.populate_monitors(displays, config)?;
+
+    let saved_window_workspaces =
+      if config.value.general.restore_window_workspaces {
+        window_state::load_window_state(&config.path)
+      } else {
+        WindowWorkspaceMap::new()
+      };
+
+    let monitors = self.monitors();
+
+    for (native_window, native_properties, monitor_idx) in
+      visible_windows.into_iter().rev()
+    {
+      let Some(nearest_monitor) = monitors.get(monitor_idx).cloned()
+      else {
+        continue;
+      };
+
+      let Some(nearest_workspace) = nearest_monitor.displayed_workspace()
+      else {
+        continue;
+      };
+
+      self.manage_and_restore_initial_window(
+        native_window,
+        native_properties,
+        &nearest_monitor,
+        nearest_workspace,
+        &saved_window_workspaces,
+        config,
+      )?;
+    }
+
+    self.finalize_populate(
+      focused_window,
+      &initial_displayed_workspaces,
+      config,
+    )?;
+
+    self.has_initialized = true;
+    self.persist_window_state(config);
+
+    Ok(())
+  }
+
+  /// Populates monitors and their initial workspaces, returning each
+  /// monitor paired with its initially displayed workspace.
+  fn populate_monitors(
+    &mut self,
+    displays: Vec<(Display, NativeMonitorProperties)>,
+    config: &UserConfig,
+  ) -> anyhow::Result<Vec<(Monitor, Workspace)>> {
+    for (native_display, native_properties) in displays {
+      let monitor = add_monitor(native_display, native_properties, self)?;
+      move_bounded_workspaces_to_new_monitor(&monitor, self, config)?;
+    }
+
+    Ok(
+      self
+        .monitors()
+        .into_iter()
+        .filter_map(|monitor| {
+          monitor
+            .displayed_workspace()
+            .map(|workspace| (monitor, workspace))
+        })
+        .collect(),
+    )
+  }
+
+  /// Manages a pre-existing window during startup and, if opted in and a
+  /// valid saved workspace exists for its `WindowId`, moves it to that
+  /// workspace.
+  fn manage_and_restore_initial_window(
+    &mut self,
+    native_window: NativeWindow,
+    native_properties: NativeWindowProperties,
+    nearest_monitor: &Monitor,
+    nearest_workspace: Workspace,
+    saved_window_workspaces: &WindowWorkspaceMap,
+    config: &mut UserConfig,
+  ) -> anyhow::Result<()> {
+    let window_id = native_window.id();
+
+    let Some(window) = manage_window_with_properties(
+      native_window,
+      native_properties,
+      nearest_monitor,
+      Some(nearest_workspace.into()),
+      self,
+      config,
+    )?
+    else {
+      return Ok(());
+    };
+
+    let Some(saved_workspace_name) =
+      saved_window_workspaces.get(&window_id)
+    else {
+      return Ok(());
+    };
+
+    // Verify that the saved workspace name still exists in user config.
+    let Some(workspace_config) = config
+      .value
+      .workspaces
+      .iter()
+      .find(|workspace_config| {
+        workspace_config.name == *saved_workspace_name
+      })
+      .cloned()
+    else {
+      return Ok(());
+    };
+
+    // Skip if the window is already on the saved workspace.
+    if window.workspace().is_some_and(|workspace| {
+      workspace.config().name == *saved_workspace_name
+    }) {
+      return Ok(());
+    }
+
+    // Activate the workspace if it isn't active yet. Respect
+    // `bind_to_monitor` when the bound monitor is present; otherwise pass
+    // the window's nearest monitor so startup doesn't depend on
+    // `focused_container()`.
+    if self.workspace_by_name(saved_workspace_name).is_none() {
+      let has_bound_monitor =
+        workspace_config.bind_to_monitor.is_some_and(|index| {
+          self
+            .monitors()
+            .iter()
+            .any(|monitor| monitor.index() == index as usize)
+        });
+
+      let target_monitor = if has_bound_monitor {
+        None
+      } else {
+        Some(nearest_monitor.clone())
+      };
+
+      activate_workspace(
+        Some(saved_workspace_name),
+        target_monitor,
+        self,
+        config,
+      )?;
+    }
+
+    move_window_to_workspace(
+      window,
+      WorkspaceTarget::Name(saved_workspace_name.clone()),
+      self,
+      config,
+    )?;
+
+    Ok(())
+  }
+
+  /// Restores focus and clean displayed workspaces across all monitors
+  /// after initial window management and workspace restoration.
+  fn finalize_populate(
+    &mut self,
+    focused_window: Option<&NativeWindow>,
+    initial_displayed_workspaces: &[(Monitor, Workspace)],
+    config: &UserConfig,
+  ) -> anyhow::Result<()> {
+    let container_to_focus: Container = focused_window
       .and_then(|focused_window| {
-        self.window_from_native(&focused_window).map(Into::into)
+        self.window_from_native(focused_window).map(Into::into)
       })
       .or_else(|| self.windows().pop().map(Into::into))
       .or_else(|| self.workspaces().pop().map(Into::into))
       .context("Failed to get container to focus.")?;
 
+    if config.value.general.restore_window_workspaces {
+      let focused_monitor_id =
+        container_to_focus.monitor().map(|monitor| monitor.id());
+
+      // Ensure non-focused monitors display a valid workspace: prefer
+      // their initially displayed workspace if it is non-empty, otherwise
+      // a non-empty workspace on that monitor, otherwise their initially
+      // displayed workspace.
+      for (monitor, initial_workspace) in initial_displayed_workspaces {
+        if Some(monitor.id()) == focused_monitor_id {
+          continue;
+        }
+
+        let initial_is_attached = initial_workspace
+          .monitor()
+          .is_some_and(|m| m.id() == monitor.id());
+
+        let workspace_to_display =
+          if initial_is_attached && initial_workspace.has_children() {
+            Some(initial_workspace.clone())
+          } else {
+            monitor
+              .workspaces()
+              .into_iter()
+              .find(CommonGetters::has_children)
+              .or_else(|| {
+                initial_is_attached.then(|| initial_workspace.clone())
+              })
+              .or_else(|| monitor.displayed_workspace())
+          };
+
+        if let Some(workspace) = workspace_to_display {
+          let target_container = workspace
+            .descendant_focus_order()
+            .next()
+            .unwrap_or_else(|| workspace.clone().into());
+
+          set_focused_descendant(
+            &target_container,
+            Some(&workspace.into()),
+          );
+        }
+      }
+    }
+
     set_focused_descendant(&container_to_focus, None);
     self.is_focus_synced = true;
+
+    if config.value.general.restore_window_workspaces {
+      // Deactivate empty workspaces that are neither displayed nor
+      // `keep_alive` (e.g. initial workspaces whose windows were all
+      // restored elsewhere, or workspaces briefly created by
+      // `move --workspace` rules before saved state took precedence).
+      for workspace in self.workspaces() {
+        if !workspace.config().keep_alive
+          && !workspace.has_children()
+          && !workspace.is_displayed()
+        {
+          deactivate_workspace(workspace, self)?;
+        }
+      }
+    }
 
     self
       .pending_sync
@@ -160,10 +443,64 @@ impl WmState {
       self.pending_sync.queue_workspace_to_reorder(workspace);
     }
 
-    platform_sync(self, config)?;
-    self.has_initialized = true;
-
     Ok(())
+  }
+
+  /// Collects the current mapping of managed window IDs to workspace
+  /// names.
+  #[must_use]
+  pub fn window_workspace_snapshot(&self) -> WindowWorkspaceMap {
+    self
+      .windows()
+      .into_iter()
+      .filter_map(|window| {
+        window
+          .workspace()
+          .map(|workspace| (window.native().id(), workspace.config().name))
+      })
+      .collect()
+  }
+
+  /// Persists the current window-to-workspace snapshot if persistence is
+  /// enabled and the snapshot has changed since the last write.
+  pub fn persist_window_state(&mut self, config: &UserConfig) {
+    if !config.value.general.restore_window_workspaces {
+      self.last_persisted_window_state = None;
+      return;
+    }
+
+    let snapshot = self.window_workspace_snapshot();
+    if self.last_persisted_window_state.as_ref() == Some(&snapshot) {
+      return;
+    }
+
+    match window_state::save_window_state(&config.path, &snapshot) {
+      Ok(()) => {
+        self.last_persisted_window_state = Some(snapshot);
+      }
+      Err(err) => {
+        warn!("Failed to persist window state: {:?}", err);
+      }
+    }
+  }
+
+  /// Unconditionally flushes the current window-to-workspace snapshot to
+  /// disk when persistence is enabled (used on graceful shutdown).
+  pub fn flush_window_state(&mut self, config: &UserConfig) {
+    if !config.value.general.restore_window_workspaces {
+      self.last_persisted_window_state = None;
+      return;
+    }
+
+    let snapshot = self.window_workspace_snapshot();
+    match window_state::save_window_state(&config.path, &snapshot) {
+      Ok(()) => {
+        self.last_persisted_window_state = Some(snapshot);
+      }
+      Err(err) => {
+        warn!("Failed to flush window state: {:?}", err);
+      }
+    }
   }
 
   pub fn monitors(&self) -> Vec<Monitor> {
@@ -683,6 +1020,12 @@ impl WmState {
 
 impl Drop for WmState {
   fn drop(&mut self) {
+    // Unit tests populate `WmState` with mock window handles that must not
+    // invoke platform windowing APIs on drop.
+    if cfg!(test) {
+      return;
+    }
+
     let managed_windows = self.windows();
 
     for window in &managed_windows {
@@ -708,5 +1051,656 @@ impl Drop for WmState {
           .set_transparency(&OpacityValue::from_alpha(u8::MAX));
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+  };
+
+  use tokio::sync::mpsc;
+  use wm_common::{
+    InvokeCommand, InvokeMoveCommand, MatchType, ParsedConfig,
+    WindowMatchConfig, WindowRuleConfig, WindowRuleEvent, WindowState,
+    WorkspaceConfig,
+  };
+  use wm_platform::{Dispatcher, Display, NativeWindow, Rect, WindowId};
+
+  use crate::{
+    commands::window::move_window_to_workspace,
+    models::{
+      NativeMonitorProperties, NativeWindowProperties, WorkspaceTarget,
+    },
+    traits::{CommonGetters, WindowGetters},
+    user_config::UserConfig,
+    window_state::{
+      load_window_state, save_window_state, window_state_path,
+      WindowWorkspaceMap,
+    },
+    wm_state::WmState,
+  };
+
+  static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+  struct TempDir(PathBuf);
+
+  impl TempDir {
+    fn new(prefix: &str) -> Self {
+      let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+      let path = std::env::temp_dir().join(format!(
+        "glazewm_wm_state_{prefix}_{}_{id}",
+        std::process::id()
+      ));
+      fs::create_dir_all(&path).unwrap();
+      Self(path)
+    }
+
+    fn config_path(&self) -> PathBuf {
+      self.0.join("config.yaml")
+    }
+  }
+
+  impl Drop for TempDir {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  fn new_test_state() -> WmState {
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    WmState::new(Dispatcher::mock(), event_tx, exit_tx)
+  }
+
+  fn make_workspaces(names: &[&str]) -> Vec<WorkspaceConfig> {
+    names
+      .iter()
+      .map(|name| WorkspaceConfig {
+        name: (*name).to_string(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: false,
+      })
+      .collect()
+  }
+
+  fn make_display(index: i32) -> (Display, NativeMonitorProperties) {
+    let x = index * 1920;
+    let props = NativeMonitorProperties::mock()
+      .device_name(format!("DISPLAY{index}"))
+      .bounds(Rect::from_xy(x, 0, 1920, 1080))
+      .working_area(Rect::from_xy(x, 0, 1920, 1040))
+      .call();
+    (Display::mock(), props)
+  }
+
+  fn make_window(
+    id: WindowId,
+    process_name: &str,
+    title: &str,
+    monitor_idx: usize,
+  ) -> (NativeWindow, NativeWindowProperties, usize) {
+    let props = NativeWindowProperties::mock()
+      .process_name(process_name.to_string())
+      .title(title.to_string())
+      .call();
+    (NativeWindow::mock_with_id(id), props, monitor_idx)
+  }
+
+  fn workspace_name_for(state: &WmState, id: WindowId) -> Option<String> {
+    state
+      .windows()
+      .into_iter()
+      .find(|window| window.native().id() == id)
+      .and_then(|window| window.workspace())
+      .map(|workspace| workspace.config().name)
+  }
+
+  #[test]
+  fn sample_config_disables_restore_by_default() {
+    let sample_yaml =
+      include_str!("../../../resources/assets/sample-config.yaml");
+    let parsed: ParsedConfig = serde_yaml::from_str(sample_yaml).unwrap();
+
+    assert!(!parsed.general.restore_window_workspaces);
+    assert!(!ParsedConfig::default().general.restore_window_workspaces);
+  }
+
+  #[test]
+  fn flag_disabled_does_not_read_or_write_state_file() {
+    let dir = TempDir::new("flag_disabled");
+    let config_path = dir.config_path();
+    let state_path = window_state_path(&config_path).unwrap();
+
+    let mut parsed = ParsedConfig::default();
+    parsed.general.restore_window_workspaces = false;
+    parsed.workspaces = make_workspaces(&["1", "2", "3"]);
+    let mut config = UserConfig::from_parsed(config_path.clone(), parsed);
+
+    // 1) When no state file exists, startup must not create one.
+    let mut state = new_test_state();
+    let w1 = make_window(WindowId(101), "app", "One", 0);
+    state
+      .populate_for_test(
+        vec![make_display(0)],
+        vec![w1],
+        None,
+        &mut config,
+      )
+      .unwrap();
+
+    assert!(!state_path.exists());
+    assert_eq!(
+      workspace_name_for(&state, WindowId(101)).as_deref(),
+      Some("1")
+    );
+
+    // 2) Even if a state file already exists, startup must neither read
+    //    nor overwrite it when the flag is disabled.
+    let sentinel = r#"{"version":1,"windows":{"101":{"workspace":"3"}}}"#;
+    fs::write(&state_path, sentinel).unwrap();
+
+    let mut state2 = new_test_state();
+    let w1_again = make_window(WindowId(101), "app", "One", 0);
+    state2
+      .populate_for_test(
+        vec![make_display(0)],
+        vec![w1_again],
+        None,
+        &mut config,
+      )
+      .unwrap();
+
+    assert_eq!(
+      workspace_name_for(&state2, WindowId(101)).as_deref(),
+      Some("1")
+    );
+    assert_eq!(fs::read_to_string(&state_path).unwrap(), sentinel);
+  }
+
+  #[test]
+  fn restores_windows_across_workspaces_and_prunes_dead_ids() {
+    let dir = TempDir::new("multi_workspace");
+    let config_path = dir.config_path();
+
+    let mut saved = WindowWorkspaceMap::new();
+    saved.insert(WindowId(101), "1".to_string());
+    saved.insert(WindowId(102), "2".to_string());
+    saved.insert(WindowId(103), "4".to_string());
+    saved.insert(WindowId(999), "3".to_string()); // Dead window ID.
+    save_window_state(&config_path, &saved).unwrap();
+
+    let mut parsed = ParsedConfig::default();
+    parsed.general.restore_window_workspaces = true;
+    parsed.workspaces = make_workspaces(&["1", "2", "3", "4"]);
+    let mut config = UserConfig::from_parsed(config_path.clone(), parsed);
+
+    let mut state = new_test_state();
+    let w1 = make_window(WindowId(101), "app", "One", 0);
+    let w2 = make_window(WindowId(102), "app", "Two", 0);
+    let w3 = make_window(WindowId(103), "app", "Three", 0);
+    let focused = w1.0.clone();
+
+    state
+      .populate_for_test(
+        vec![make_display(0)],
+        vec![w1, w2, w3],
+        Some(&focused),
+        &mut config,
+      )
+      .unwrap();
+
+    assert_eq!(
+      workspace_name_for(&state, WindowId(101)).as_deref(),
+      Some("1")
+    );
+    assert_eq!(
+      workspace_name_for(&state, WindowId(102)).as_deref(),
+      Some("2")
+    );
+    assert_eq!(
+      workspace_name_for(&state, WindowId(103)).as_deref(),
+      Some("4")
+    );
+    assert!(state.workspace_by_name("3").is_none());
+
+    // Dead window ID 999 should be pruned from the persisted file.
+    let persisted = load_window_state(&config_path);
+    assert_eq!(persisted.len(), 3);
+    assert!(!persisted.contains_key(&WindowId(999)));
+    assert_eq!(
+      persisted.get(&WindowId(101)).map(String::as_str),
+      Some("1")
+    );
+    assert_eq!(
+      persisted.get(&WindowId(102)).map(String::as_str),
+      Some("2")
+    );
+    assert_eq!(
+      persisted.get(&WindowId(103)).map(String::as_str),
+      Some("4")
+    );
+  }
+
+  #[test]
+  fn respects_bind_to_monitor_and_nearest_monitor_fallback() {
+    let dir = TempDir::new("bind_to_monitor");
+    let config_path = dir.config_path();
+
+    let mut saved = WindowWorkspaceMap::new();
+    // Bound to monitor 1.
+    saved.insert(WindowId(201), "4".to_string());
+    // Unbound -> nearest monitor (0).
+    saved.insert(WindowId(202), "5".to_string());
+    // Bound to disconnected monitor 9 -> nearest monitor (0).
+    saved.insert(WindowId(203), "6".to_string());
+    save_window_state(&config_path, &saved).unwrap();
+
+    let mut parsed = ParsedConfig::default();
+    parsed.general.restore_window_workspaces = true;
+    parsed.workspaces = vec![
+      WorkspaceConfig {
+        name: "1".to_string(),
+        display_name: None,
+        bind_to_monitor: Some(0),
+        keep_alive: false,
+      },
+      WorkspaceConfig {
+        name: "2".to_string(),
+        display_name: None,
+        bind_to_monitor: Some(1),
+        keep_alive: false,
+      },
+      WorkspaceConfig {
+        name: "4".to_string(),
+        display_name: None,
+        bind_to_monitor: Some(1),
+        keep_alive: false,
+      },
+      WorkspaceConfig {
+        name: "5".to_string(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: false,
+      },
+      WorkspaceConfig {
+        name: "6".to_string(),
+        display_name: None,
+        bind_to_monitor: Some(9),
+        keep_alive: false,
+      },
+    ];
+    let mut config = UserConfig::from_parsed(config_path, parsed);
+
+    let mut state = new_test_state();
+    // All three windows physically start on monitor 0.
+    let w1 = make_window(WindowId(201), "app", "Bound", 0);
+    let w2 = make_window(WindowId(202), "app", "Unbound", 0);
+    let w3 = make_window(WindowId(203), "app", "DisconnectedBound", 0);
+
+    state
+      .populate_for_test(
+        vec![make_display(0), make_display(1)],
+        vec![w1, w2, w3],
+        None,
+        &mut config,
+      )
+      .unwrap();
+
+    let ws4 = state.workspace_by_name("4").unwrap();
+    let ws5 = state.workspace_by_name("5").unwrap();
+    let ws6 = state.workspace_by_name("6").unwrap();
+
+    assert_eq!(ws4.monitor().unwrap().index(), 1);
+    assert_eq!(ws5.monitor().unwrap().index(), 0);
+    assert_eq!(ws6.monitor().unwrap().index(), 0);
+
+    assert_eq!(
+      workspace_name_for(&state, WindowId(201)).as_deref(),
+      Some("4")
+    );
+    assert_eq!(
+      workspace_name_for(&state, WindowId(202)).as_deref(),
+      Some("5")
+    );
+    assert_eq!(
+      workspace_name_for(&state, WindowId(203)).as_deref(),
+      Some("6")
+    );
+  }
+
+  #[test]
+  fn stale_workspace_name_falls_back_to_default_placement() {
+    let dir = TempDir::new("stale_workspace");
+    let config_path = dir.config_path();
+
+    let mut saved = WindowWorkspaceMap::new();
+    saved.insert(WindowId(301), "removed-workspace".to_string());
+    save_window_state(&config_path, &saved).unwrap();
+
+    let mut parsed = ParsedConfig::default();
+    parsed.general.restore_window_workspaces = true;
+    parsed.workspaces = make_workspaces(&["1", "2"]);
+    let mut config = UserConfig::from_parsed(config_path.clone(), parsed);
+
+    let mut state = new_test_state();
+    let w1 = make_window(WindowId(301), "app", "Stale", 0);
+    state
+      .populate_for_test(
+        vec![make_display(0)],
+        vec![w1],
+        None,
+        &mut config,
+      )
+      .unwrap();
+
+    assert_eq!(
+      workspace_name_for(&state, WindowId(301)).as_deref(),
+      Some("1")
+    );
+    assert!(state.workspace_by_name("removed-workspace").is_none());
+
+    // Persisted snapshot should now reflect the actual workspace ("1").
+    let persisted = load_window_state(&config_path);
+    assert_eq!(
+      persisted.get(&WindowId(301)).map(String::as_str),
+      Some("1")
+    );
+  }
+
+  #[test]
+  fn ignored_window_is_not_restored_or_persisted() {
+    let dir = TempDir::new("ignored_window");
+    let config_path = dir.config_path();
+
+    let mut saved = WindowWorkspaceMap::new();
+    saved.insert(WindowId(401), "3".to_string());
+    saved.insert(WindowId(402), "2".to_string());
+    save_window_state(&config_path, &saved).unwrap();
+
+    let mut parsed = ParsedConfig::default();
+    parsed.general.restore_window_workspaces = true;
+    parsed.workspaces = make_workspaces(&["1", "2", "3"]);
+    parsed.window_rules = vec![WindowRuleConfig {
+      commands: vec![InvokeCommand::Ignore],
+      match_window: vec![WindowMatchConfig {
+        window_process: Some(MatchType::Equals {
+          equals: "ignored-app".to_string(),
+        }),
+        ..WindowMatchConfig::default()
+      }],
+      on: vec![WindowRuleEvent::Manage],
+      run_once: true,
+    }];
+    let mut config = UserConfig::from_parsed(config_path.clone(), parsed);
+
+    let mut state = new_test_state();
+    let ignored = make_window(WindowId(401), "ignored-app", "Ignored", 0);
+    let normal = make_window(WindowId(402), "normal-app", "Normal", 0);
+
+    state
+      .populate_for_test(
+        vec![make_display(0)],
+        vec![ignored, normal],
+        None,
+        &mut config,
+      )
+      .unwrap();
+
+    assert!(workspace_name_for(&state, WindowId(401)).is_none());
+    assert!(state.workspace_by_name("3").is_none());
+    assert_eq!(
+      workspace_name_for(&state, WindowId(402)).as_deref(),
+      Some("2")
+    );
+
+    let persisted = load_window_state(&config_path);
+    assert!(!persisted.contains_key(&WindowId(401)));
+    assert_eq!(
+      persisted.get(&WindowId(402)).map(String::as_str),
+      Some("2")
+    );
+  }
+
+  #[test]
+  fn saved_workspace_overrides_move_rule_and_keeps_other_rules() {
+    let dir = TempDir::new("window_rules_precedence");
+    let config_path = dir.config_path();
+
+    let mut saved = WindowWorkspaceMap::new();
+    saved.insert(WindowId(501), "2".to_string());
+    save_window_state(&config_path, &saved).unwrap();
+
+    let mut parsed = ParsedConfig::default();
+    parsed.general.restore_window_workspaces = true;
+    parsed.workspaces = make_workspaces(&["1", "2", "4"]);
+    parsed.window_rules = vec![WindowRuleConfig {
+      commands: vec![
+        InvokeCommand::SetFloating {
+          centered: Some(true),
+          shown_on_top: Some(false),
+          x_pos: None,
+          y_pos: None,
+          width: None,
+          height: None,
+        },
+        InvokeCommand::Move(InvokeMoveCommand {
+          direction: None,
+          workspace_in_direction: None,
+          workspace: Some("4".to_string()),
+          next_active_workspace: false,
+          prev_active_workspace: false,
+          next_workspace: false,
+          prev_workspace: false,
+          next_active_workspace_on_monitor: false,
+          prev_active_workspace_on_monitor: false,
+          recent_workspace: false,
+        }),
+      ],
+      match_window: vec![WindowMatchConfig {
+        window_process: Some(MatchType::Equals {
+          equals: "notes".to_string(),
+        }),
+        ..WindowMatchConfig::default()
+      }],
+      on: vec![WindowRuleEvent::Manage],
+      run_once: true,
+    }];
+    let mut config = UserConfig::from_parsed(config_path, parsed);
+
+    let mut state = new_test_state();
+    let w1 = make_window(WindowId(501), "notes", "Notes", 0);
+    state
+      .populate_for_test(
+        vec![make_display(0)],
+        vec![w1],
+        None,
+        &mut config,
+      )
+      .unwrap();
+
+    let window = state
+      .windows()
+      .into_iter()
+      .find(|w| w.native().id() == WindowId(501))
+      .unwrap();
+
+    assert_eq!(window.workspace().unwrap().config().name, "2");
+    assert!(matches!(window.state(), WindowState::Floating(_)));
+    // Workspace "4" was emptied when saved workspace "2" took precedence
+    // and should be deactivated cleanly.
+    assert!(state.workspace_by_name("4").is_none());
+  }
+
+  #[test]
+  fn preserves_focused_window_and_other_monitors_displayed_workspaces() {
+    let dir = TempDir::new("final_focus_and_display");
+    let config_path = dir.config_path();
+
+    // Monitor 0 initially displays "1"; monitor 1 initially displays "2".
+    // Both monitors also have windows restored to hidden workspaces ("3"
+    // and "4").
+    let mut saved = WindowWorkspaceMap::new();
+    saved.insert(WindowId(601), "1".to_string());
+    saved.insert(WindowId(602), "3".to_string());
+    saved.insert(WindowId(603), "2".to_string());
+    saved.insert(WindowId(604), "4".to_string());
+    save_window_state(&config_path, &saved).unwrap();
+
+    let mut parsed = ParsedConfig::default();
+    parsed.general.restore_window_workspaces = true;
+    parsed.workspaces = make_workspaces(&["1", "2", "3", "4"]);
+    let mut config = UserConfig::from_parsed(config_path, parsed);
+
+    let mut state = new_test_state();
+    // Remember `visible_windows` is iterated in reverse z-order, so items
+    // at index 0 are processed last.
+    let w_hidden_m0 = make_window(WindowId(602), "app", "HiddenM0", 0);
+    let w_hidden_m1 = make_window(WindowId(604), "app", "HiddenM1", 1);
+    let w_visible_m0 = make_window(WindowId(601), "app", "FocusedM0", 0);
+    let w_visible_m1 = make_window(WindowId(603), "app", "VisibleM1", 1);
+    let focused = w_visible_m0.0.clone();
+
+    state
+      .populate_for_test(
+        vec![make_display(0), make_display(1)],
+        vec![w_hidden_m0, w_hidden_m1, w_visible_m0, w_visible_m1],
+        Some(&focused),
+        &mut config,
+      )
+      .unwrap();
+
+    let focused_window = state
+      .focused_container()
+      .unwrap()
+      .as_window_container()
+      .unwrap();
+    assert_eq!(focused_window.native().id(), WindowId(601));
+
+    let monitors = state.monitors();
+    assert_eq!(
+      monitors[0].displayed_workspace().unwrap().config().name,
+      "1"
+    );
+    assert_eq!(
+      monitors[1].displayed_workspace().unwrap().config().name,
+      "2"
+    );
+  }
+
+  #[test]
+  fn other_monitor_prefers_non_empty_workspace_when_initial_is_empty() {
+    let dir = TempDir::new("non_empty_fallback");
+    let config_path = dir.config_path();
+
+    // Monitor 0 initially displays "1" (focused window 701 stays on "1").
+    // Monitor 1 initially displays "2", but its only window (702) is
+    // restored to "4", leaving "2" empty.
+    let mut saved = WindowWorkspaceMap::new();
+    saved.insert(WindowId(701), "1".to_string());
+    saved.insert(WindowId(702), "4".to_string());
+    save_window_state(&config_path, &saved).unwrap();
+
+    let mut parsed = ParsedConfig::default();
+    parsed.general.restore_window_workspaces = true;
+    parsed.workspaces = make_workspaces(&["1", "2", "3", "4"]);
+    let mut config = UserConfig::from_parsed(config_path, parsed);
+
+    let mut state = new_test_state();
+    let w1 = make_window(WindowId(701), "app", "Focused", 0);
+    let w2 = make_window(WindowId(702), "app", "OtherMonitor", 1);
+    let focused = w1.0.clone();
+
+    state
+      .populate_for_test(
+        vec![make_display(0), make_display(1)],
+        vec![w1, w2],
+        Some(&focused),
+        &mut config,
+      )
+      .unwrap();
+
+    let focused_window = state
+      .focused_container()
+      .unwrap()
+      .as_window_container()
+      .unwrap();
+    assert_eq!(focused_window.native().id(), WindowId(701));
+
+    let monitors = state.monitors();
+    assert_eq!(
+      monitors[0].displayed_workspace().unwrap().config().name,
+      "1"
+    );
+    assert_eq!(
+      monitors[1].displayed_workspace().unwrap().config().name,
+      "4"
+    );
+    // Empty, non-displayed, non-keep_alive workspace "2" should be
+    // deactivated.
+    assert!(state.workspace_by_name("2").is_none());
+  }
+
+  #[test]
+  fn persist_diffs_against_last_snapshot_and_flush_writes_unconditionally()
+  {
+    let dir = TempDir::new("diff_and_flush");
+    let config_path = dir.config_path();
+    let state_path = window_state_path(&config_path).unwrap();
+
+    let mut parsed = ParsedConfig::default();
+    parsed.general.restore_window_workspaces = true;
+    parsed.workspaces = make_workspaces(&["1", "2"]);
+    let mut config = UserConfig::from_parsed(config_path.clone(), parsed);
+
+    let mut state = new_test_state();
+    let w1 = make_window(WindowId(801), "app", "One", 0);
+    state
+      .populate_for_test(
+        vec![make_display(0)],
+        vec![w1],
+        None,
+        &mut config,
+      )
+      .unwrap();
+
+    assert!(state_path.exists());
+
+    // Remove the file externally; calling `persist_window_state` without
+    // any state change should be a no-op because the snapshot matches the
+    // cached last persisted state.
+    fs::remove_file(&state_path).unwrap();
+    state.persist_window_state(&config);
+    assert!(!state_path.exists());
+
+    // Move the window to workspace "2"; now the snapshot changed so
+    // `persist_window_state` must write.
+    let window = state.windows().into_iter().next().unwrap();
+    move_window_to_workspace(
+      window,
+      WorkspaceTarget::Name("2".to_string()),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    state.persist_window_state(&config);
+
+    assert!(state_path.exists());
+    assert_eq!(
+      load_window_state(&config_path)
+        .get(&WindowId(801))
+        .map(String::as_str),
+      Some("2")
+    );
+
+    // Removing the file again and calling `flush_window_state` must write
+    // unconditionally.
+    fs::remove_file(&state_path).unwrap();
+    state.flush_window_state(&config);
+    assert!(state_path.exists());
   }
 }

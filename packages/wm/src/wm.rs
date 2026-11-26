@@ -147,6 +147,8 @@ impl WindowManager {
       platform_sync(state, config)?;
     }
 
+    state.persist_window_state(config);
+
     Ok(())
   }
 
@@ -178,6 +180,8 @@ impl WindowManager {
     if state.pending_sync.has_changes() {
       platform_sync(state, config)?;
     }
+
+    state.persist_window_state(config);
 
     Ok(new_subject_container_id)
   }
@@ -799,6 +803,9 @@ impl WindowManager {
     ) {
       tracing::warn!("Failed to run shutdown commands: {:?}", err);
     }
+
+    // Flush window-to-workspace state on graceful shutdown.
+    self.state.flush_window_state(config);
 
     // Emit remaining WM events before exiting.
     while let Ok(wm_event) = self.event_rx.try_recv() {

@@ -1,5 +1,5 @@
 use anyhow::Context;
-use tracing::info;
+use tracing::{info, warn};
 use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
 use wm_platform::{NativeWindow, RectDelta};
 
@@ -29,15 +29,52 @@ pub fn manage_window(
     return Ok(());
   };
 
-  // Create the window instance. This may fail if the window handle has
-  // already been destroyed.
-  let window = try_warn!(create_window(
+  let nearest_monitor = try_warn!(state
+    .nearest_monitor(&native_window)
+    .context("No nearest monitor."));
+
+  manage_window_with_properties(
     native_window,
     native_properties,
+    &nearest_monitor,
     target_parent,
     state,
-    config
-  ));
+    config,
+  )?;
+
+  Ok(())
+}
+
+/// Manages a window whose manageability and native properties have already
+/// been resolved.
+///
+/// Returns `Ok(Some(window))` if the window remains managed after running
+/// `Manage` window rules, or `Ok(None)` if it could not be created or was
+/// ignored by a window rule.
+pub(crate) fn manage_window_with_properties(
+  native_window: NativeWindow,
+  native_properties: NativeWindowProperties,
+  nearest_monitor: &Monitor,
+  target_parent: Option<Container>,
+  state: &mut WmState,
+  config: &mut UserConfig,
+) -> anyhow::Result<Option<WindowContainer>> {
+  // Create the window instance. This may fail if the window handle has
+  // already been destroyed.
+  let window = match create_window(
+    native_window,
+    native_properties,
+    nearest_monitor,
+    target_parent,
+    state,
+    config,
+  ) {
+    Ok(window) => window,
+    Err(err) => {
+      warn!("{}", err);
+      return Ok(None);
+    }
+  };
 
   // Set the newly added window as focus descendant. This means the window
   // rules will be run as if the window is focused.
@@ -76,19 +113,21 @@ pub fn manage_window(
       if window.state() == WindowState::Tiling {
         window.parent().context("No parent.")?
       } else {
-        window.into()
+        window.clone().into()
       },
     );
+
+    return Ok(Some(window));
   }
 
-  Ok(())
+  Ok(None)
 }
 
 /// Checks if a window is manageable and retrieves its native properties.
 ///
 /// Returns `Ok(Some(properties))` if the window is manageable and its
 /// properties were retrieved successfully.
-fn check_is_manageable(
+pub(crate) fn check_is_manageable(
   native_window: &NativeWindow,
 ) -> anyhow::Result<Option<NativeWindowProperties>> {
   if !native_window.is_visible()? {
@@ -153,21 +192,18 @@ fn check_is_manageable(
 fn create_window(
   native_window: NativeWindow,
   native_properties: NativeWindowProperties,
+  nearest_monitor: &Monitor,
   target_parent: Option<Container>,
-  state: &mut WmState,
+  state: &WmState,
   config: &UserConfig,
 ) -> anyhow::Result<WindowContainer> {
-  let nearest_monitor = state
-    .nearest_monitor(&native_window)
-    .context("No nearest monitor.")?;
-
   let nearest_workspace = nearest_monitor
     .displayed_workspace()
     .context("No nearest workspace.")?;
 
   let gaps_config = config.value.gaps.clone();
   let window_state =
-    window_state_to_create(&native_properties, &nearest_monitor, config)?;
+    window_state_to_create(&native_properties, nearest_monitor, config)?;
 
   // Attach the new window as the first child of the target parent (if
   // provided), otherwise, add as a sibling of the focused container.

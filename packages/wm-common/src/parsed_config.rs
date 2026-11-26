@@ -69,6 +69,7 @@ impl Default for GapsConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GeneralConfig {
   /// Config for automatically moving the cursor.
   pub cursor_jump: CursorJumpConfig,
@@ -96,6 +97,10 @@ pub struct GeneralConfig {
 
   /// Affects which windows get shown in the native Windows taskbar.
   pub show_all_in_taskbar: bool,
+
+  /// Whether to persist window-to-workspace assignments and restore them
+  /// on startup for pre-existing windows.
+  pub restore_window_workspaces: bool,
 }
 
 impl Default for GeneralConfig {
@@ -118,6 +123,7 @@ impl Default for GeneralConfig {
         }
       },
       show_all_in_taskbar: false,
+      restore_window_workspaces: false,
     }
   }
 }
